@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.1.0"
+version       = "0.2.0"
 author        = "Jason Nielsen"
 description   = "Implementation of dual numbers"
 license       = "MIT"
@@ -8,8 +8,8 @@ license       = "MIT"
 
 # Dependencies
 
-requires "nim >= 1.0.4"
+requires "nim >= 2.0.0"
 
 # Tests
 task test, "Runs the test suite.":
-  exec "nimble c -y -r dual/dual"
+  exec "nim c -r --hints:off tests/tdual.nim"
