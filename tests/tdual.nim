@@ -575,6 +575,72 @@ suite "single precision (extended)":
     check near(hypot(x, 0.8'f32), dual32(1.0, 0.6), tol32)
     check x ^ 2 == x * x
 
+suite "unseeded arguments contribute exactly zero":
+  # A dual number with derivative part 0 is a constant. At a point where a
+  # function is singular (an infinite or NaN derivative), it must still add
+  # nothing to the derivative of the whole expression rather than turning it
+  # into NaN through 0 * inf. This is what makes a gradient by one seeded
+  # variable at a time correct when another input sits on a singular point.
+  setup:
+    let x = dual(2.0)                 # the variable we differentiate by
+
+  test "one-argument functions at their singular points":
+    let c0 = dual(0.0, 0.0)
+    let c1 = dual(1.0, 0.0)
+    let cm1 = dual(-1.0, 0.0)
+    # (Only functions whose value stays finite there: an infinite value,
+    # as of inv(0), makes x * value NaN in any arithmetic.)
+    for f in [x * sqrt(c0), x * cbrt(c0), x * arcsin(c1), x * arccos(cm1),
+              x * arccosh(c1), x * pow(c0, 0.5), x * (c0 ^ 0.5),
+              x * pow(c0, dual(0.5, 0.0)), x * hypot(c0, c0),
+              x * arctan2(c0, c0),
+              sqrt(c0) + x, ln(c0) * 0.0 + x * 0.0]:
+      check not isNaN(f.dre)
+
+  test "derivatives are exact, not just finite":
+    check (x * sqrt(dual(0.0, 0.0))).dre == 0.0
+    check (x + sqrt(dual(0.0, 0.0))).dre == 1.0
+    check (x * cbrt(dual(0.0, 0.0)) + x * x).dre == 4.0
+    check (x * arcsin(dual(1.0, 0.0))).dre == PI / 2
+    check (sqrt(dual(0.0, 0.0)) + ln(x)).dre == 0.5
+    check (x * hypot(dual(0.0, 0.0), dual(0.0, 0.0))).dre == 0.0
+    check (x / dual(4.0, 0.0)).dre == 0.25
+
+  test "division by an unseeded zero":
+    # 1/0 is infinite; its derivative part must not be NaN when unseeded.
+    check (1.0 / dual(0.0, 0.0)).dre == 0.0
+    check inv(dual(0.0, 0.0)) == dual(Inf, 0.0)
+
+  test "a constant base of zero with a varying exponent":
+    # 0^y is identically 0 for y > 0, so its derivative in y is 0, not NaN.
+    for y0 in [0.5, 1.0, 2.0, 3.5]:
+      check pow(0.0, dual(y0)) == dual(0.0, 0.0)
+      check 0.0 ^ dual(y0) == dual(0.0, 0.0)
+      check pow(0, dual(y0)) == dual(0.0, 0.0)
+      check pow(dual(0.0, 0.0), dual(y0)) == dual(0.0, 0.0)
+    check pow(0'f32, dual32(2.0)) == dual32(0, 0)
+
+  test "zero base, varying base: d/dx x^b at 0":
+    check pow(dual(0.0), dual(3.0, 0.0)) == dual(0.0, 0.0)
+    check pow(dual(0.0), dual(1.0, 0.0)) == dual(0.0, 1.0)
+
+  test "a seeded argument at a singular point still gives inf, as it should":
+    check (sqrt(dual(0.0))).dre == Inf
+    check classify((ln(dual(0.0))).dre) == fcInf
+
+  test "pow fast and slow paths agree":
+    for a in [0.3, 1.0, 2.5, 40.0]:
+      for y in [-1.5, 0.5, 1.0, 2.0, 3.7]:
+        check near(pow(dual(a), y), dual(pow(a, y), y * pow(a, y - 1)), 1e-14)
+
+  test "pow when a^y overflows or underflows":
+    let big = pow(dual(1e200), 2.0)
+    check big.re == Inf
+    check near(big.dre, 2e200, tol64)
+    let tiny = pow(dual(1e-200), 2.0)
+    check tiny.re == 0.0
+    check near(tiny.dre, 2e-200, tol64)
+
 # unittest keeps its console formatter in a global that is never freed; drop it
 # so valgrind sees a clean exit.
 resetOutputFormatters()

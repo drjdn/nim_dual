@@ -1,6 +1,6 @@
 ## This module implements dual numbers.
 
-import math
+import std/[fenv, math]
 
 type
   Dual*[T: SomeFloat] = object
@@ -24,11 +24,49 @@ proc dual64*(re: float64, dre: float64 = 1.0): Dual[float64] =
   result.re = re
   result.dre = dre
 
+# ---------------------------------------------------------------------------
+# Chain rule
+#
+# Every function below is defined by its value and derivative at ``x.re``;
+# these two procs propagate them. An unseeded (zero) derivative part
+# contributes exactly zero, so a constant argument never turns into NaN
+# through ``inf * 0`` (for example ``sqrt`` of a constant 0 while
+# differentiating with respect to another variable).
+#
+# Only an infinite or NaN derivative can break that (a finite one times zero
+# is already zero), so each proc checks once that its derivatives are finite
+# and then multiplies plainly; the per-term zero checks run only otherwise.
+#
+# The formulas are those of the ``hyperdual`` package, so a dual number's
+# ``dre`` equals the ``e1`` part of the same computation on hyper-dual
+# numbers.
+# ---------------------------------------------------------------------------
+
+proc term[T](f, m: T): T {.inline.} =
+  ## ``f * m``, but exactly zero when ``m`` is zero.
+  if m == 0: T(0) else: f * m
+
+proc finite[T](f: T): bool {.inline.} =
+  ## True unless ``f`` is infinite or NaN.
+  abs(f) <= maximumPositiveValue(T)
+
+proc chain[T](x: Dual[T], f0, f1: T): Dual[T] {.inline.} =
+  ## ``f(x)`` from ``f`` and ``f'`` evaluated at ``x.re``.
+  result.re = f0
+  result.dre = if finite(f1): f1 * x.dre else: term(f1, x.dre)
+
+proc chain2[T](x, y: Dual[T], f, fx, fy: T): Dual[T] {.inline.} =
+  ## ``f(x, y)`` from its value and partial derivatives at ``(x.re, y.re)``.
+  result.re = f
+  result.dre =
+    if finite(fx) and finite(fy): fx * x.dre + fy * y.dre
+    else: term(fx, x.dre) + term(fy, y.dre)
+
 proc inv*[T](x: Dual[T]): Dual[T] =
   ## Reciprocal of dual number ``x``.
-  result.re= 1.0 / x.re
-  result.dre = -x.dre / (x.re*x.re)
-  
+  let r = 1 / x.re
+  chain(x, r, -r * r)
+
 proc `==` *[T](x, y: Dual[T]): bool =
   ## Compare two dual numbers ``x`` and ``y`` for equality.
   result = x.re == y.re and x.dre == y.dre
@@ -78,8 +116,7 @@ proc `/` *[T](x: T, y: Dual[T]): Dual[T] =
 
 proc `/` *[T](x, y: Dual[T]): Dual[T] =
   ## Divide dual number ``x`` by dual number ``y``.
-  result.re =  x.re / y.re
-  result.dre = (x.dre * y.re - x.re * y.dre) / (y.re * y.re)
+  x * inv(y)
 
 proc `*` *[T](x: T, y: Dual[T]): Dual[T] =
   ## Multiply a real number ``x`` and a dual number ``y``.
@@ -153,87 +190,105 @@ proc `$` *(x: Dual): string =
   ## Returns ``x``'s string representation as ``"(re, dre)"``.
   result = "(" & $x.re & ", " & $x.dre & ")"
 
+proc isNormalFloat[T](f: T): bool {.inline.} =
+  ## True if ``f`` is finite, nonzero and not subnormal (false for NaN).
+  abs(f) >= minimumPositiveValue(T) and abs(f) <= maximumPositiveValue(T)
+
+# ``a^(y-1)`` is ``f/a`` for ``f = a^y``: a division instead of another call
+# to ``pow``. That holds to rounding while ``f`` is a normal number and ``a``
+# is nonzero; anything else (a zero base, overflow, underflow, NaN) takes the
+# slower path with a separate ``pow`` call.
+
 proc pow*[T](x: Dual[T], y: T): Dual[T] =
   ## Dual number ``x`` raised to the power ``y``.
-  result.re = pow(x.re, y)
+  let
+    a = x.re
+    f = pow(a, y)
+  if a != 0 and isNormalFloat(f):
+    return chain(x, f, y * f / a)
   # Guard y == 0 explicitly: at x == 0 the general formula is 0 * inf = NaN.
-  result.dre = if y == 0: T(0) else: x.dre * y * pow(x.re, y - 1)
+  chain(x, f, if y == 0: T(0) else: y * pow(a, y - 1))
 
 proc pow*[T](x, y: Dual[T]): Dual[T] =
   ## Dual number ``x`` raised to the power ``y``.
-  result.re = pow(x.re, y.re)
-  result.dre = if y.re == 0: T(0) else: x.dre * y.re * pow(x.re, y.re - 1)
-  # The ln(x) term is only needed (and only defined for x > 0) when the
-  # exponent itself varies.
-  if y.dre != 0:
-    result.dre += result.re * ln(x.re) * y.dre
+  # The ln(x) term only matters (and is only defined for x > 0) when the
+  # exponent itself varies; ``chain2`` drops it when it does not.
+  let
+    a = x.re
+    b = y.re
+    f = pow(a, b)
+    l = ln(a)
+  if a != 0 and isNormalFloat(f):
+    # fx is computed exactly as in ``pow(x, b)`` above, so a constant
+    # exponent gives bit-identical results either way.
+    return chain2(x, y, f, fx = b * f / a, fy = f * l)
+  # At a == 0, f * ln(a) is 0 * -inf; where f is zero (b > 0) the true limit
+  # is zero.
+  chain2(x, y, f,
+         fx = if b == 0: T(0) else: b * pow(a, b - 1),
+         fy = if f == 0: T(0) else: f * l)
 
 proc pow*[T](x: T, y: Dual[T]): Dual[T] =
   ## Real number ``x`` raised to the dual power ``y``.
-  result.re = pow(x, y.re)
-  result.dre = result.re * ln(x) * y.dre
+  # When f == 0 (x == 0 with y > 0) the base is flat in y, but ln(0) = -inf
+  # would make f * ln(x) NaN; the derivative is exactly zero there.
+  let f = pow(x, y.re)
+  chain(y, f, if f == 0: T(0) else: f * ln(x))
 
 proc sqrt*[T](x: Dual[T]): Dual[T] =
-  ## Square root for a dual number ``x``.
-  result = pow(x, 0.5)
-  
+  ## Square root of ``x``.
+  let s = sqrt(x.re)
+  chain(x, s, 0.5 / s)
+
 proc exp*[T](x: Dual[T]): Dual[T] =
   ## ``e`` raised to the power ``x``.
-  var
-    ex = exp(x.re)
-  result.re = ex
-  result.dre = x.dre * ex
+  let ex = exp(x.re)
+  chain(x, ex, ex)
 
 proc ln*[T](x: Dual[T]): Dual[T] =
   ## Natural log of ``x``.
-  result.re = ln(x.re)
-  result.dre = x.dre / x.re
+  chain(x, ln(x.re), 1 / x.re)
 
 proc sin*[T](x: Dual[T]): Dual[T] =
   ## Sine of ``x``.
-  result.re = sin(x.re)
-  result.dre = x.dre * cos(x.re)
+  chain(x, sin(x.re), cos(x.re))
 
 proc cos*[T](x: Dual[T]): Dual[T] =
   ## Cosine of ``x``.
-  result.re = cos(x.re)
-  result.dre = -x.dre * sin(x.re)
+  chain(x, cos(x.re), -sin(x.re))
 
 proc tan*[T](x: Dual[T]): Dual[T] =
   ## Tangent of ``x``.
-  result = sin(x) / cos(x)
+  let t = tan(x.re)
+  chain(x, t, 1 + t * t)
 
 proc arcsin*[T](x: Dual[T]): Dual[T] =
   ## Inverse sine of ``x``.
-  result.re = arcsin(x.re)
-  result.dre = x.dre / sqrt(1.0 - x.re * x.re)
+  let a = x.re
+  chain(x, arcsin(a), 1 / sqrt(1 - a * a))
 
 proc arccos*[T](x: Dual[T]): Dual[T] =
   ## Inverse cosine of ``x``.
-  result.re = arccos(x.re)
-  result.dre = -x.dre / sqrt(1.0 - x.re * x.re)
+  let a = x.re
+  chain(x, arccos(a), -(1 / sqrt(1 - a * a)))
 
 proc arctan*[T](x: Dual[T]): Dual[T] =
   ## Inverse tangent of ``x``.
-  result.re = arctan(x.re)
-  result.dre = x.dre / (1.0 + x.re * x.re)
+  let a = x.re
+  chain(x, arctan(a), 1 / (1 + a * a))
 
 proc sinh*[T](x: Dual[T]): Dual[T] =
   ## Hyperbolic sine of ``x``.
-  result.re = sinh(x.re)
-  result.dre = x.dre * cosh(x.re)
+  chain(x, sinh(x.re), cosh(x.re))
 
 proc cosh*[T](x: Dual[T]): Dual[T] =
   ## Hyperbolic cosine of ``x``.
-  result.re = cosh(x.re)
-  result.dre = x.dre * sinh(x.re)
+  chain(x, cosh(x.re), sinh(x.re))
 
 proc tanh*[T](x: Dual[T]): Dual[T] =
   ## Hyperbolic tangent of ``x``.
-  var
-    tanhx = tanh(x.re)
-  result.re = tanhx
-  result.dre = x.dre * (1.0 - tanhx * tanhx)
+  let t = tanh(x.re)
+  chain(x, t, 1 - t * t)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -336,8 +391,8 @@ mixedOverloads(copySign)
 
 proc `^` *[T](x: Dual[T], y: Natural): Dual[T] =
   ## ``x`` raised to the integer power ``y``.
-  result.re = x.re ^ y
-  result.dre = if y == 0: T(0) else: T(y) * (x.re ^ (y - 1)) * x.dre
+  let a = x.re
+  chain(x, a ^ y, if y == 0: T(0) else: T(y) * a ^ (y - 1))
 
 proc `^` *[T](x: Dual[T], y: T): Dual[T] =
   ## ``x`` raised to the real power ``y``; same as ``pow``.
@@ -361,18 +416,16 @@ proc `^` *[T](x, y: Dual[T]): Dual[T] =
 
 proc cbrt*[T](x: Dual[T]): Dual[T] =
   ## Cube root of ``x``.
-  result.re = cbrt(x.re)
-  result.dre = x.dre / (3 * result.re * result.re)
+  let c = cbrt(x.re)
+  chain(x, c, 1 / (3 * (c * c)))
 
 proc log10*[T](x: Dual[T]): Dual[T] =
   ## Base 10 logarithm of ``x``.
-  result.re = log10(x.re)
-  result.dre = x.dre / (x.re * ln(T(10)))
+  chain(x, log10(x.re), 1 / (x.re * ln(T(10))))
 
 proc log2*[T](x: Dual[T]): Dual[T] =
   ## Base 2 logarithm of ``x``.
-  result.re = log2(x.re)
-  result.dre = x.dre / (x.re * ln(T(2)))
+  chain(x, log2(x.re), 1 / (x.re * ln(T(2))))
 
 proc log*[T](x, base: Dual[T]): Dual[T] =
   ## Logarithm of ``x`` to the base ``base``.
@@ -382,8 +435,8 @@ mixedOverloads(log)
 
 proc hypot*[T](x, y: Dual[T]): Dual[T] =
   ## ``sqrt(x*x + y*y)``.
-  result.re = hypot(x.re, y.re)
-  result.dre = (x.re * x.dre + y.re * y.dre) / result.re
+  let h = hypot(x.re, y.re)
+  chain2(x, y, h, fx = x.re / h, fy = y.re / h)
 
 mixedOverloads(hypot)
 
@@ -393,25 +446,29 @@ mixedOverloads(hypot)
 
 proc arctan2*[T](y, x: Dual[T]): Dual[T] =
   ## Angle of the point ``(x, y)``; the arc tangent of ``y / x``.
-  result.re = arctan2(y.re, x.re)
-  result.dre = (x.re * y.dre - y.re * x.dre) / (x.re * x.re + y.re * y.re)
+  let
+    a = x.re
+    b = y.re
+    r2 = a * a + b * b
+  # ``chain2``'s first argument is ``y`` here, so its ``fx`` is d/dy.
+  chain2(y, x, arctan2(b, a), fx = a / r2, fy = -b / r2)
 
 mixedOverloads(arctan2)
 
 proc arcsinh*[T](x: Dual[T]): Dual[T] =
   ## Inverse hyperbolic sine of ``x``.
-  result.re = arcsinh(x.re)
-  result.dre = x.dre / sqrt(x.re * x.re + 1)
+  let a = x.re
+  chain(x, arcsinh(a), 1 / sqrt(a * a + 1))
 
 proc arccosh*[T](x: Dual[T]): Dual[T] =
   ## Inverse hyperbolic cosine of ``x``.
-  result.re = arccosh(x.re)
-  result.dre = x.dre / sqrt(x.re * x.re - 1)
+  let a = x.re
+  chain(x, arccosh(a), 1 / sqrt(a * a - 1))
 
 proc arctanh*[T](x: Dual[T]): Dual[T] =
   ## Inverse hyperbolic tangent of ``x``.
-  result.re = arctanh(x.re)
-  result.dre = x.dre / (1 - x.re * x.re)
+  let a = x.re
+  chain(x, arctanh(a), 1 / (1 - a * a))
 
 # The reciprocal functions are defined exactly as ``std/math`` defines them, so
 # the values agree with the real versions and the derivatives follow from the
@@ -502,24 +559,23 @@ proc digamma*[T: SomeFloat](x: T): T =
 when compiles(erf(1.0)):
   proc erf*[T](x: Dual[T]): Dual[T] =
     ## Error function of ``x``.
-    result.re = erf(x.re)
-    result.dre = x.dre * T(2 / sqrt(PI)) * exp(-x.re * x.re)
+    let a = x.re
+    chain(x, erf(a), T(2 / sqrt(PI)) * exp(-a * a))
 
   proc erfc*[T](x: Dual[T]): Dual[T] =
     ## Complementary error function of ``x``.
-    result.re = erfc(x.re)
-    result.dre = -x.dre * T(2 / sqrt(PI)) * exp(-x.re * x.re)
+    let a = x.re
+    chain(x, erfc(a), -(T(2 / sqrt(PI)) * exp(-a * a)))
 
 when compiles(gamma(1.0)):
   proc gamma*[T](x: Dual[T]): Dual[T] =
     ## Gamma function of ``x``.
-    result.re = gamma(x.re)
-    result.dre = x.dre * result.re * digamma(x.re)
+    let g = gamma(x.re)
+    chain(x, g, g * digamma(x.re))
 
   proc lgamma*[T](x: Dual[T]): Dual[T] =
     ## Natural log of the absolute value of the gamma function of ``x``.
-    result.re = lgamma(x.re)
-    result.dre = x.dre * digamma(x.re)
+    chain(x, lgamma(x.re), digamma(x.re))
 
 # ---------------------------------------------------------------------------
 # Rounding and remainders

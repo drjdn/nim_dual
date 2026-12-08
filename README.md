@@ -37,6 +37,14 @@ dual numbers by their real part, so `min`, `max` and `clamp` work too. A real
 `digamma` function is also exported. The integer-only functions (`fac`,
 `binom`, `gcd`, `floorDiv`, ...) have no dual counterpart.
 
+An argument whose derivative part is zero (a constant) contributes exactly zero
+to the derivative, even where the function is singular. So `x * sqrt(c)` with
+`c = dual(0.0, 0.0)` has derivative 0, not NaN, which matters when you
+differentiate by one variable at a time while another input sits at such a
+point. The formulas are those of the
+`hyperdual` package, so `dre` equals
+the `e1` part of the same computation on hyper-dual numbers.
+
 Testing
 -------
 
